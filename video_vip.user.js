@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name              全网VIP视频免费解析去广告【最新3.2】
 // @namespace         video_vip
-// @version           3.2.11
+// @version           3.2.12
 // @description       全网VIP视频免费破解去广告，支持爱奇艺、腾讯、优酷、芒果、哔哩哔哩等主流视频网站VIP视频解析，适配桌面端和移动端【脚本长期维护更新，完全免费，无广告，仅限学习交流！】
 // @license           GPL-3.0 License
 // @icon              https://cdn.jsdmirror.com/gh/88lin/picx-images-hosting@master/favicon.67xwxgc03y.svg
@@ -44,12 +44,17 @@
 // @require           https://cdn.jsdmirror.com/npm/jquery@3.7.1/dist/jquery.min.js
 // @connect           wsyzy.cc
 // @connect           api.wsyzy.net
-// @grant             unsafeWindow
+// @inject-into       content
 // @grant             GM_addStyle
 // @grant             GM_openInTab
 // @grant             GM_getValue
 // @grant             GM_setValue
 // @grant             GM_xmlhttpRequest
+// @grant             GM.addStyle
+// @grant             GM.openInTab
+// @grant             GM.getValue
+// @grant             GM.setValue
+// @grant             GM.xmlHttpRequest
 // @charset		      UTF-8
 // @compatible        firefox
 // @compatible        chrome
@@ -57,6 +62,25 @@
 // @downloadURL https://cdn.jsdmirror.com/gh/88lin/video_vip@main/video_vip.user.js
 // @updateURL https://cdn.jsdmirror.com/gh/88lin/video_vip@main/video_vip.user.js
 // ==/UserScript==
+
+// Safari 的 Userscripts 使用异步 GM API，Tampermonkey 也支持旧版 GM_* API。
+const scriptManager = {
+    async getValue(key, fallback) {
+        return typeof GM_getValue === "function" ? GM_getValue(key, fallback) : GM.getValue(key, fallback);
+    },
+    async setValue(key, value) {
+        return typeof GM_setValue === "function" ? GM_setValue(key, value) : GM.setValue(key, value);
+    },
+    async addStyle(css) {
+        return typeof GM_addStyle === "function" ? GM_addStyle(css) : GM.addStyle(css);
+    },
+    async openTab(url) {
+        if (typeof GM_openInTab === "function") {
+            return GM_openInTab(url, {active: true, insert: true, setParent: true});
+        }
+        return GM.openInTab(url);
+    }
+};
 
 const util = (function () {
     let mediaCleanerStarted = false;
@@ -196,9 +220,13 @@ const util = (function () {
 })();
 
 const superVip = (function () {
+    function reportError(error) {
+        console.warn("[video_vip]", error);
+    }
 
     const _CONFIG_ = {
-        isMobile: navigator.userAgent.match(/(Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini)/i),
+        isMobile: /(Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini)/i.test(navigator.userAgent) ||
+            (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1),
         currentPlayerNode: null,
         vipBoxId: 'vip_jx_box' + Math.ceil(Math.random() * 100000000),
         iframeWrapperClass: 'vip_jx_iframe_wrapper',
@@ -407,20 +435,21 @@ const superVip = (function () {
         const API = 'https://api.wsyzy.net/api.php/provide/vod/';
         const PLAYER = 'https://wsyzy.vip/m3u8/?url=';
 
-        function req(url) {
-            return new Promise((resolve, reject) => {
-                GM_xmlhttpRequest({
-                    method: 'GET',
-                    url,
-                    timeout: 8000,
-                    onload: res => {
-                        if (res.status === 200 && res.responseText) resolve(res.responseText);
-                        else reject(new Error('resp_err'));
-                    },
-                    onerror: () => reject(new Error('net_err')),
-                    ontimeout: () => reject(new Error('timeout'))
-                });
-            });
+        async function req(url) {
+            const options = {method: 'GET', url, timeout: 8000, responseType: 'text'};
+            const response = typeof GM_xmlhttpRequest === 'function'
+                ? await new Promise((resolve, reject) => {
+                    GM_xmlhttpRequest({
+                        ...options,
+                        onload: resolve,
+                        onerror: () => reject(new Error('net_err')),
+                        ontimeout: () => reject(new Error('timeout')),
+                        onabort: () => reject(new Error('已取消'))
+                    });
+                })
+                : await GM.xmlHttpRequest(options);
+            if (response.status === 200 && response.responseText) return response.responseText;
+            throw new Error('resp_err');
         }
 
         async function searchList(title) {
@@ -1036,18 +1065,21 @@ const superVip = (function () {
     })();
 
     class BaseConsumer {
-        constructor() {
-            this.parse = () => {
-                util.findTargetEle('body')
-                    .then((container) => this.preHandle(container))
-                    .then((container) => this.generateElement(container))
-                    .then((container) => this.bindEvent(container))
-                    .then((container) => this.autoPlay(container))
-                    .then((container) => this.postHandle(container));
-            }
+        constructor(autoPlayEnabled) {
+            this.autoPlayEnabled = autoPlayEnabled;
+            this.selectionSaved = Promise.resolve();
         }
 
-        preHandle(container) {
+        async parse() {
+            const container = await util.findTargetEle('body');
+            await this.generateElement(container);
+            this.preHandle();
+            this.bindEvent();
+            this.autoPlay();
+            this.postHandle();
+        }
+
+        preHandle() {
             [...new Set(((_CONFIG_.currentPlayerNode.displayNodes || []).concat(_CONFIG_.currentPlayerNode.cleanupNodes || [])).filter(Boolean))].forEach((selector) => {
                 document.querySelectorAll(selector).forEach((obj) => {
                     obj.style.setProperty("display", "none", "important");
@@ -1055,11 +1087,10 @@ const superVip = (function () {
                     obj.style.setProperty("pointer-events", "none", "important");
                 });
             });
-            return new Promise((resolve, reject) => resolve(container));
         }
 
-        generateElement(container) {
-            GM_addStyle(`
+        async generateElement(container) {
+            await scriptManager.addStyle(`
                         #${_CONFIG_.vipBoxId} {cursor:pointer; position:fixed; top:120px; left:0px; z-index:2147483647; text-align:left; display:block !important; visibility:visible !important; opacity:1 !important; pointer-events:auto !important; font-family:-apple-system,BlinkMacSystemFont,"Microsoft YaHei","Segoe UI",sans-serif;}
                         #${_CONFIG_.vipBoxId} .img_box{width:32px; height:32px;line-height:32px;text-align:center;color:#fff7ed !important;background:#334155;border:1px solid rgba(255,255,255,.18);box-shadow:0 5px 16px rgba(2,8,23,.3),inset 0 1px 0 rgba(255,255,255,.16);margin:3px 0px;border-radius:9px !important;}
                         #${_CONFIG_.vipBoxId} .vip_icon > .img_box{background:#6d28d9;border-color:#a78bfa;box-shadow:0 5px 16px rgba(109,40,217,.34),inset 0 1px 0 rgba(255,255,255,.18);}
@@ -1114,7 +1145,7 @@ const superVip = (function () {
                 }
             });
 
-            let autoPlay = !!GM_getValue(_CONFIG_.autoPlayerKey, null) ? "开" : "关";
+            const autoPlay = this.autoPlayEnabled ? "开" : "关";
 
             $(container).append(`
                 <div id="${_CONFIG_.vipBoxId}">
@@ -1155,7 +1186,6 @@ const superVip = (function () {
                     <div class="img_box" id="vip_auto" style="color:white;font-size:16px;font-weight:bold;border-radius:5px;" title="是否打开自动解析。若自动解析失败，请手动选择其它接口尝试！！">${autoPlay}</div>
                     <div class="img_box" id="vip_reload" style="color:white;font-size:14px;font-weight:bold;border-radius:5px;" title="刷新当前解析画面">刷</div>
                 </div>`);
-            return new Promise((resolve, reject) => resolve(container));
         }
 
         reloadCurrentPlayer() {
@@ -1175,7 +1205,7 @@ const superVip = (function () {
             }
         }
 
-        bindEvent(container) {
+        bindEvent() {
             const vipBox = $(`#${_CONFIG_.vipBoxId}`);
             if (_CONFIG_.isMobile) {
                 vipBox.find(".vip_icon").on("click", () => vipBox.find(".vip_list").toggle());
@@ -1199,26 +1229,28 @@ const superVip = (function () {
             });
             vipBox.find(".vip_repo_btn").on("click", (event) => {
                 event.stopPropagation();
-                GM_openInTab("https://github.com/88lin/video_vip/", {active: true, insert: true, setParent: true});
+                scriptManager.openTab("https://github.com/88lin/video_vip/").catch(reportError);
             });
             vipBox.find(".vip_sponsor_btn").on("click", (event) => {
                 event.stopPropagation();
-                GM_openInTab("https://blog.88lin.eu.org/coffee", {active: true, insert: true, setParent: true});
+                scriptManager.openTab("https://blog.88lin.eu.org/coffee").catch(reportError);
             });
             vipBox.find(".vip_more_btn").on("click", (event) => {
                 event.stopPropagation();
-                GM_openInTab("https://blog.88lin.eu.org/article/46", {active: true, insert: true, setParent: true});
+                scriptManager.openTab("https://blog.88lin.eu.org/article/46").catch(reportError);
             });
             vipBox.find(".vip_web_btn").on("click", (event) => {
                 event.stopPropagation();
-                GM_openInTab("https://go.88lin.eu.org/vip", {active: true, insert: true, setParent: true});
+                scriptManager.openTab("https://go.88lin.eu.org/vip").catch(reportError);
             });
             vipBox.find(".vip_list .nq-li").each((liIndex, item) => {
                 item.addEventListener("click", () => {
                     const index = parseInt($(item).attr("data-index"));
                     _CONFIG_.manualPicked = true;
-                    GM_setValue(_CONFIG_.autoPlayerVal, index);
-                    GM_setValue(_CONFIG_.flag, "true");
+                    this.selectionSaved = this.selectionSaved.then(async () => {
+                        await scriptManager.setValue(_CONFIG_.autoPlayerVal, index);
+                        await scriptManager.setValue(_CONFIG_.flag, "true");
+                    }).catch(reportError);
                     _this.showPlayerWindow(_CONFIG_.videoParseList[index]);
                     vipBox.find(".vip_list li").removeClass("selected");
                     $(item).addClass("selected");
@@ -1237,7 +1269,7 @@ const superVip = (function () {
                     wsyzyDirect.stop();
                     if (_CONFIG_.cleanupTimer) { clearInterval(_CONFIG_.cleanupTimer); _CONFIG_.cleanupTimer = null; }
                     let url = videoObj.url + window.location.href;
-                    GM_openInTab(url, {active: true, insert: true, setParent: true});
+                    scriptManager.openTab(url).catch(reportError);
                 });
             });
 
@@ -1279,49 +1311,44 @@ const superVip = (function () {
                     e.preventDefault();
                 })
             });
-            return new Promise((resolve, reject) => resolve(container));
         }
 
-        autoPlay(container) {
+        autoPlay() {
             const vipBox = $(`#${_CONFIG_.vipBoxId}`);
-            vipBox.find("#vip_auto").on("click", function () {
-                if (!!GM_getValue(_CONFIG_.autoPlayerKey, null)) {
-                    GM_setValue(_CONFIG_.autoPlayerKey, null);
-                    $(this).html("关");
-                    $(this).attr("title", "是否打开自动解析。若自动解析失败，请手动选择其它接口尝试！");
-                } else {
-                    GM_setValue(_CONFIG_.autoPlayerKey, "true");
-                    $(this).html("开");
-                }
-                setTimeout(function () {
+            let saving = false;
+            vipBox.find("#vip_auto").on("click", async (event) => {
+                if (saving) return;
+                saving = true;
+                const button = event.currentTarget;
+                try {
+                    await scriptManager.setValue(_CONFIG_.autoPlayerKey, this.autoPlayEnabled ? null : "true");
+                    await this.selectionSaved;
+                    button.textContent = this.autoPlayEnabled ? "关" : "开";
                     window.location.reload();
-                }, 200);
+                } catch (error) {
+                    saving = false;
+                    reportError(error);
+                }
             });
 
-            if (!!GM_getValue(_CONFIG_.autoPlayerKey, null)) {
-                this.selectPlayer();
-            }
-            return new Promise((resolve, reject) => resolve(container));
+            if (this.autoPlayEnabled) this.selectPlayer();
         }
 
         selectPlayer() {
-            let index = GM_getValue(_CONFIG_.autoPlayerVal, 1);
-            let autoObj = _CONFIG_.videoParseList[index];
-            if (!autoObj || !autoObj.type.includes("1")) return;
-            let _th = this;
-            setTimeout(function () {
-                // directMode/manualPicked 检查必须在定时器触发时进行：
-                // 等待期间用户可能已手动点了直连或其他解析源，此时不应再自动播放
-                // （既避免覆盖用户选择，也避免对同一源重复执行导致播放器重建）
-                if (_CONFIG_.directMode || _CONFIG_.manualPicked) return;
-                // 重新读取：以用户最后的选择为准
-                let idx = GM_getValue(_CONFIG_.autoPlayerVal, 1);
-                let obj = _CONFIG_.videoParseList[idx];
-                if (!obj || !obj.type.includes("1")) return;
-                _th.showPlayerWindow(obj);
-                const vipBox = $(`#${_CONFIG_.vipBoxId}`);
-                vipBox.find(`.vip_list [data-index="${idx}"]`).addClass("selected");
-                vipBox.find("#vip_auto").attr("title", `自动解析源：${obj.name}`);
+            setTimeout(async () => {
+                try {
+                    const index = await scriptManager.getValue(_CONFIG_.autoPlayerVal, 1);
+                    // 读取设置期间，手动选择也可能接管播放器。
+                    if (_CONFIG_.directMode || _CONFIG_.manualPicked) return;
+                    const videoObj = _CONFIG_.videoParseList[index];
+                    if (!videoObj || !videoObj.type.includes("1")) return;
+                    this.showPlayerWindow(videoObj);
+                    const vipBox = $(`#${_CONFIG_.vipBoxId}`);
+                    vipBox.find(`.vip_list [data-index="${index}"]`).addClass("selected");
+                    vipBox.find("#vip_auto").attr("title", `自动解析源：${videoObj.name}`);
+                } catch (error) {
+                    reportError(error);
+                }
             }, 1500);
         }
 
@@ -1392,19 +1419,23 @@ const superVip = (function () {
                 }).catch(() => {});
         }
 
-        postHandle(container) {
-            if (!!GM_getValue(_CONFIG_.autoPlayerKey, null)) {
+        postHandle() {
+            if (this.autoPlayEnabled) {
                 util.urlChangeReload();
             } else {
                 let oldHref = window.location.href;
-                let interval = setInterval(() => {
-                    let newHref = window.location.href;
-                    if (oldHref !== newHref) {
-                        oldHref = newHref;
-                        if (!!GM_getValue(_CONFIG_.flag, null)){
+                const interval = setInterval(async () => {
+                    const newHref = window.location.href;
+                    if (oldHref === newHref) return;
+                    oldHref = newHref;
+                    try {
+                        await this.selectionSaved;
+                        if (await scriptManager.getValue(_CONFIG_.flag, null) && oldHref === newHref) {
                             clearInterval(interval);
                             window.location.reload();
                         }
+                    } catch (error) {
+                        reportError(error);
                     }
                 }, 1000);
             }
@@ -1416,42 +1447,40 @@ const superVip = (function () {
     }
 
     return {
-        start: () => {
-            GM_setValue(_CONFIG_.flag, null);
-            // 一次性索引迁移：videoParseList 在 index 0 插入了「无损云解析」，老用户存储的索引需要 +1
-            const migKey = 'wsyzy_idx_migrated_' + window.location.host;
-            if (!GM_getValue(migKey, false)) {
-                const oldVal = GM_getValue(_CONFIG_.autoPlayerVal, null);
-                if (typeof oldVal === 'number' && oldVal >= 0) {
-                    GM_setValue(_CONFIG_.autoPlayerVal, oldVal + 1);
-                }
-                GM_setValue(migKey, true);
-            }
-            // 一次性索引迁移：videoParseList 在 index 1 插入了「臻享解析」，已存储索引 >= 1 的旧选择需要再 +1
-            const zxMigKey = 'zx_idx_migrated_' + window.location.host;
-            if (!GM_getValue(zxMigKey, false)) {
-                const zxOldVal = GM_getValue(_CONFIG_.autoPlayerVal, null);
-                if (typeof zxOldVal === 'number' && zxOldVal >= 1) {
-                    GM_setValue(_CONFIG_.autoPlayerVal, zxOldVal + 1);
-                }
-                GM_setValue(zxMigKey, true);
-            }
-            let mallCase = 'Default';
-            let playerNode = _CONFIG_.playerContainers.filter(value => value.host === window.location.host);
-            if (playerNode === null || playerNode.length <= 0) {
+        start: async () => {
+            const playerNode = _CONFIG_.playerContainers.find(value => value.host === window.location.host);
+            if (!playerNode) {
                 console.warn(window.location.host + "该网站暂不支持，请联系作者，作者将会第一时间处理（注意：请记得提供有问题的网址）");
                 return;
             }
-            _CONFIG_.currentPlayerNode = playerNode[0];
-            mallCase = _CONFIG_.currentPlayerNode.name;
+            _CONFIG_.currentPlayerNode = playerNode;
+
+            await scriptManager.setValue(_CONFIG_.flag, null);
+            // 一次性索引迁移：videoParseList 在 index 0 插入了「无损云解析」，老用户存储的索引需要 +1
+            const migKey = 'wsyzy_idx_migrated_' + window.location.host;
+            if (!(await scriptManager.getValue(migKey, false))) {
+                const oldVal = await scriptManager.getValue(_CONFIG_.autoPlayerVal, null);
+                if (typeof oldVal === 'number' && oldVal >= 0) {
+                    await scriptManager.setValue(_CONFIG_.autoPlayerVal, oldVal + 1);
+                }
+                await scriptManager.setValue(migKey, true);
+            }
+            // 一次性索引迁移：videoParseList 在 index 1 插入了「臻享解析」，已存储索引 >= 1 的旧选择需要再 +1
+            const zxMigKey = 'zx_idx_migrated_' + window.location.host;
+            if (!(await scriptManager.getValue(zxMigKey, false))) {
+                const zxOldVal = await scriptManager.getValue(_CONFIG_.autoPlayerVal, null);
+                if (typeof zxOldVal === 'number' && zxOldVal >= 1) {
+                    await scriptManager.setValue(_CONFIG_.autoPlayerVal, zxOldVal + 1);
+                }
+                await scriptManager.setValue(zxMigKey, true);
+            }
+            const autoPlayEnabled = Boolean(await scriptManager.getValue(_CONFIG_.autoPlayerKey, null));
             const consumers = { Default: DefaultConsumer };
-            const targetConsumer = new (consumers[mallCase] || DefaultConsumer)();
-            targetConsumer.parse();
+            const targetConsumer = new (consumers[playerNode.name] || DefaultConsumer)(autoPlayEnabled);
+            await targetConsumer.parse();
         }
     }
 
 })();
 
-(function () {
-    superVip.start();
-})();
+superVip.start().catch(error => console.warn("[video_vip] 脚本初始化失败", error));
